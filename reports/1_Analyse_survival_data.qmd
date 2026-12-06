@@ -1,0 +1,184 @@
+---
+title: "1_Analyze survival data"
+author: "Olivier Cotto, Nicolas O. Rode"
+date: "`r format(Sys.Date(), '%d-%B-%Y')`"
+format:
+  html:
+    toc: true
+    toc-location: left
+    number-sections: true
+embed-resources: true
+---
+
+TODO: Compute SE using parametric bootstrap <https://www.r-bloggers.com/2020/01/simulating-parametric-survival-model-with-parametric-bootstrap-to-capture-uncertainty/> 
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+devtools::load_all()
+
+```
+
+# Load data
+```{r, eval=TRUE}
+## Read data
+data <- readxl::read_excel(path=file.path(here::here(), "data", "raw_data", "pone.0180821.s002.xlsx"))
+
+names(data)
+
+data <- data |>
+  dplyr::filter(`Sex (1: male, 2: female)`==1)
+## Rename data
+data <- data |>
+  dplyr::rename(t=`Survival in days`, status=`Status (1: accidental death or lost, 2: natural death)`, sex=`Sex (1: male, 2: female)`, irradiation_dose=`Irradiation dose (Gy)`)|>
+  dplyr::mutate(sex=as.factor(ifelse(sex==1, "M", "F")))
+
+## Change status for survreg (0: right censored, 1: dead at the time)
+data <- data |>
+  dplyr::mutate(status=status-1)|>
+  dplyr::mutate(irradiation_doseF=as.factor(irradiation_dose))
+
+
+
+
+```
+
+# Plot survival rate
+## With surviminer
+```{r, eval=TRUE}
+library(survminer)
+
+fit <- survival::survfit(Surv(time=t, event=status) ~ -1 + irradiation_dose , data = data)
+
+plot(fit, las=1, col=rev(c("#CC0000", "#FF6666", "#FF9900", "#CCCC99", "gray", "#33CCFF", "#0033FF","#0000CC")))
+abline(h=0.5)
+
+p1 <- ggsurvplot(
+  fit, 
+  data = data, 
+  linewidth = 1,                 # change line size
+  palette = 
+    rev(c("#CC0000", "#FF6666", "#FF9900", "#CCCC99", "gray", "#33CCFF", "#0033FF","#0000CC")),# custom color palettes
+  legend = "none",
+  conf.int = TRUE,          # Add confidence interval
+#  pval = TRUE,              # Add p-value
+ # risk.table = TRUE,        # Add risk table
+ # risk.table.col = "strata",# Risk table color by groups
+ # legend.labs = 
+#    c("Male", "Female"),    # Change legend labels
+ # risk.table.height = 0.25, # Useful to change when you have multiple groups
+  ggtheme = theme_bw()      # Change ggplot2 theme
+)
+
+p1 <- p1$plot + geom_hline(yintercept=0.5, linetype=2) + xlab("Age (days)")+
+  guides(color = "none", fill = "none", linetype = "none")
+#p1+ theme(legend.position="none")
+p1
+ggsave(
+  filename=file.path(here::here(), "plots", "Survival_rate.pdf"),
+  width = 20,
+  height = 10,
+  units = "cm")
+```
+
+## With lifelihood
+```{r, eval=TRUE}
+pak::pak("nrode/Lifelihood")
+library(lifelihood)
+
+right_censoring_date <- 1000
+
+data <- data |>
+  dplyr::mutate(mortality_start=ifelse(status==1, t-1, t), mortality_end=ifelse(status==1, t, right_censoring_date)) |>
+  dplyr::mutate(sex2=as.numeric(sex)-1)|> 
+  dplyr::mutate(sex_start=t)|> 
+  dplyr::mutate(sex_end=right_censoring_date)
+  
+dataLFH <- lifelihood::as_lifelihoodData(
+  df = data,
+  matclutch=FALSE,
+  sex = "sex2",
+  sex_start = "sex_start",
+  sex_end = "sex_end",
+  mortality_start = "mortality_start",
+  mortality_end = "mortality_end",
+  covariates = c("irradiation_doseF"),
+  dist = data.frame(mortality = c("wei", "exp", "lgn")),
+  right_censoring_date = right_censoring_date
+)
+
+
+config <- list(
+  mortality = list(expt_death = "irradiation_doseF", survival_param2 = "irradiation_doseF")
+)
+
+
+results_multiple <- lifelihood::lifelihood(
+  lifelihoodData = dataLFH,
+  config = config,
+  raise_estimation_warning = FALSE,
+  n_fit=10
+)
+
+comparison <- summary(results_multiple$all_models)
+comparison$fit
+max(comparison$likelihood)
+best_aicc <- results_multiple$all_models[[comparison$fit[1]]]
+best_aicc$dist
+
+## Fit with a single model
+
+comparison$seeds[1]
+dataLFH2 <- dataLFH
+dataLFH2$dist <- data.frame(mortality="exp")
+
+config2 <- list(
+  mortality = list(expt_death = "irradiation_doseF")
+)
+
+results <- lifelihood::lifelihood(
+  seeds=best_aicc$seeds,
+  lifelihoodData = dataLFH2,
+  config = config2,
+  raise_estimation_warning = FALSE,
+  n_fit=1
+)
+summary(results)
+logLik(results)
+AICc(results)
+
+p  <- plot_fitted_event_rate(
+  results,
+  interval_width = 6,
+  event = "mortality",
+  use_facet = TRUE,
+  groupby = c("irradiation_doseF"),
+  xlab = "Age (days)",
+  ylab = "Fitted Mortality Rate"
+)
+
+p <- p + ggplot2::scale_y_log10() + ylim(0, 1)
+p  
+ggsave(
+  filename=file.path(here::here(), "plots", "Mortality_rate_6day-interval_obs_pred.pdf"),
+  width = 30,
+  height = 10,
+  units = "cm")
+
+```
+
+# Survival analyses
+```{r, eval=TRUE}
+
+
+msat <- survival::survreg(Surv(time=t, event=status) ~ -1 + irradiation_doseF + strata(irradiation_doseF), dist="weibull", data = data)
+
+msat2 <- survival::survreg(Surv(time=t, event=status) ~ -1 + irradiation_doseF, dist="exponential", data = data)
+
+summary(msat)
+
+MuMIn::model.sel(msat, msat2)
+
+coef(msat)
+summary(msat)
+1/msat$scale
+```
